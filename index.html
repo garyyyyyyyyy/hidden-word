@@ -155,30 +155,47 @@ async function setM(patch){await put(PT.main(),{...M(),...patch})}
 
 /* ---------- networking (PeerJS: free public broker, browser-to-browser) ---------- */
 const PID=c=>'hiddenword-devilsplan-v1-'+c;
+let retryT=null,openT=null,tries=0;
+const later=(f,ms)=>{clearTimeout(retryT);retryT=setTimeout(f,ms)};
+const NETERR=['network','server-error','socket-error','socket-closed','browser-incompatible','webrtc'];
+function watchOpen(){clearTimeout(openT);openT=setTimeout(()=>{if(peer&&!peer.open&&mode==='online'){net="Can't reach the connection server. This network may block it: try mobile data or a hotspot.";render()}},12000)}
 function hostPeer(){
-  peer=new Peer(PID(code));net='Opening room…';
-  peer.on('open',()=>{net='Room open';render()});
-  peer.on('connection',conn=>{
-    conn.on('open',()=>{conns.push(conn);conn.send({t:'state',s:sharedSnap()})});
+  try{peer?.destroy()}catch(e){}
+  const p=peer=new Peer(PID(code));net='Opening room…';watchOpen();render();
+  p.on('open',()=>{if(p!==peer)return;clearTimeout(openT);net='Room open · friends can join';render()});
+  p.on('connection',conn=>{if(p!==peer)return;
+    conn.on('open',()=>{conns.push(conn);conn.send({t:'state',s:sharedSnap()});render()});
     conn.on('data',d=>{if(d?.t==='put'&&typeof d.path==='string'&&d.path.startsWith(`hw/${code}/`)&&d.path!==PT.main()&&d.data&&typeof d.data==='object'){cache[d.path]=d.data;broadcast();react()}});
-    conn.on('close',()=>{conns=conns.filter(x=>x!==conn)});
+    conn.on('close',()=>{conns=conns.filter(x=>x!==conn);render()});
   });
-  peer.on('disconnected',()=>{try{peer.reconnect()}catch(e){}});
-  peer.on('error',e=>{if(e.type==='unavailable-id'){net='Code busy, retrying…';render();peer.destroy();setTimeout(()=>{if(mode==='online'&&netHost)hostPeer()},5000)}else{net='Network issue: '+e.type;render()}});
+  p.on('disconnected',()=>{if(p!==peer)return;if(mode!=='online'||!netHost)return;net='Room paused, reconnecting…';render();later(()=>{try{peer.reconnect();watchOpen()}catch(e){hostPeer()}},1500)});
+  p.on('error',e=>{if(p!==peer)return;if(mode!=='online'||!netHost)return;
+    if(e.type==='unavailable-id'){net='Reclaiming room code…';render();later(hostPeer,5000)}
+    else if(NETERR.includes(e.type)){net="Can't reach the connection server, retrying… (blocked network? try mobile data)";render();later(hostPeer,5000)}
+    else{net='Network issue: '+e.type;render()}});
 }
 function clientPeer(){
-  peer=new Peer();net='Connecting…';
-  peer.on('open',connect);
-  peer.on('disconnected',()=>{try{peer.reconnect()}catch(e){}});
-  peer.on('error',e=>{if(e.type==='peer-unavailable'){net='Waiting for host '+code+'…';render();setTimeout(connect,3000)}else{net='Network issue: '+e.type;render()}});
+  try{peer?.destroy()}catch(e){}
+  const p=peer=new Peer();net='Connecting to server…';tries=0;watchOpen();render();
+  p.on('open',()=>{if(p!==peer)return;clearTimeout(openT);connect()});
+  p.on('disconnected',()=>{if(p!==peer)return;if(mode==='online'&&!netHost)later(()=>{try{peer.reconnect()}catch(e){clientPeer()}},1500)});
+  p.on('error',e=>{if(p!==peer)return;if(mode!=='online'||netHost)return;
+    if(e.type==='peer-unavailable'){tries++;net=`Room ${code} not found yet (try ${tries}). Check the code, and that the host's screen says "Room open".`;render();later(connect,3000)}
+    else if(NETERR.includes(e.type)){net="Can't reach the connection server, retrying… (blocked network? try mobile data)";render();later(clientPeer,5000)}
+    else{net='Network issue: '+e.type;render()}});
 }
 function connect(){
-  if(!peer||peer.destroyed||mode!=='online')return;
+  if(!peer||peer.destroyed||!peer.open||mode!=='online')return;
+  try{hostConn?.close()}catch(e){}
+  net=`Looking for room ${code}…`;render();
   const c=peer.connect(PID(code),{reliable:true});hostConn=c;
-  c.on('open',()=>{net='Connected';const q=outbox;outbox=[];q.forEach(send);render()});
+  c.on('open',()=>{net='Connected to room';const q=outbox;outbox=[];q.forEach(send);render()});
   c.on('data',d=>{if(d?.t!=='state'||!d.s)return;for(const k of Object.keys(cache))if(!k.startsWith('local/'))delete cache[k];Object.assign(cache,d.s);react()});
-  c.on('close',()=>{if(hostConn===c){net='Reconnecting…';render();setTimeout(connect,2000)}});
+  c.on('close',()=>{if(hostConn===c&&mode==='online'){net='Lost the host, reconnecting…';render();later(connect,2000)}});
 }
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState!=='visible'||mode!=='online'||!peer)return;
+  if(peer.destroyed)netHost?hostPeer():clientPeer();else if(peer.disconnected){try{peer.reconnect();watchOpen()}catch(e){}}
+  else if(!netHost&&!hostConn?.open)later(connect,300)});
 function enter(c,asHost){
   leave(true);mode='online';code=c;netHost=asHost;ui.wantJoin=true;LS.set('hw_last',{code:c,host:asHost});
   const sec=LS.get('hw_sec_'+c);if(sec)cache[PT.sec(me)]=sec;
@@ -189,7 +206,7 @@ function enter(c,asHost){
 function create(){const n=($('#nm')?.value||'').trim();if(!n)return flash('Enter your name first.');LS.set('hw_name',n);
   enter(Array.from({length:4},()=>'ABCDEFGHJKLMNPQRSTUVWXYZ'[Math.floor(Math.random()*24)]).join(''),true)}
 function join(c){const n=($('#nm')?.value||'').trim();if(!n)return flash('Enter your name first.');LS.set('hw_name',n);enter(c,false)}
-function leave(silent){try{peer?.destroy()}catch(e){}peer=null;conns=[];hostConn=null;outbox=[];net='';for(const k in cache)delete cache[k];
+function leave(silent){clearTimeout(retryT);clearTimeout(openT);const p=peer;peer=null;try{p?.destroy()}catch(e){}peer=null;conns=[];hostConn=null;outbox=[];net='';for(const k in cache)delete cache[k];
   mode=null;code=null;netHost=false;ui={settings:{...DEF},localNames:ui.localNames};if(!silent){history.replaceState(null,'',location.pathname);render()}}
 
 /* ---------- host engine ---------- */
@@ -280,7 +297,7 @@ function boardHTML(){
     <div class="stg"><div class="lbl">Stage 1 clues · the white line is 95%</div>${clueRows({clues:ex})}</div>
     <p class="note" style="margin-top:14px">The hidden word was <i>anchor</i>, and the nautical clues all stayed under 95%. Its 10 closest words are about TV news (an anchor reads the news), so a news clue would cross 95% and send everyone the wrong way.</p>`}
   if(!m)return `<div class="empty pulse">${esc(net||'Loading…')}</div>`;
-  if(m.phase==='lobby'){const ps=players();return `<div class="lbl">Lobby</div><div class="big">Game code ${esc(code)}</div><p class="note">Friends open this site, type the code, and join. Or send them the invite link.</p><div class="list">${ps.map(u=>`<span class="chip">${esc(nameOf(u))}${cache[PT.main()].host===u?' <b>host</b>':''}</span>`).join('')}</div>`}
+  if(m.phase==='lobby'){const ps=players();return `<div class="lbl">Lobby</div><div class="big">Game code ${esc(code)}</div><p class="${net.startsWith('Room open')?'':'pulse'}" style="font-weight:700">${esc(net)}${netHost&&net.startsWith('Room open')?' · '+conns.length+' connected':''}</p><p class="note">Friends open this site, type the code, and join, or use the invite link. Keep this page open. On a phone, switching apps pauses the room until you come back.</p><div class="list">${ps.map(u=>`<span class="chip">${esc(nameOf(u))}${cache[PT.main()].host===u?' <b>host</b>':''}</span>`).join('')}</div>`}
   if(m.phase==='pick')return `<div class="lbl">Round ${m.round}${m.round===2?' · all points doubled':''}</div><div class="big">Choose your hidden word</div><div class="list">${m.order.map(u=>`<span class="chip">${esc(nameOf(u))} ${(cache[PT.p(u)]?.picked||0)>=m.round?'<b>ready</b>':'<span class="pulse">choosing…</span>'}</span>`).join('')}</div>`;
   if(m.phase==='end'){const r=[...m.order].sort((a,b)=>(m.scores[b]||0)-(m.scores[a]||0)),t=m.scores[r[0]]||0,tops=r.filter(u=>(m.scores[u]||0)===t);
     return `<div class="lbl">Final result</div><div class="big">${tops.length>1?'Tie: '+tops.map(nameOf).map(esc).join(' & '):esc(nameOf(r[0]))+' wins'}</div><ul class="sb pod" style="margin-top:12px">${r.map((u,i)=>`<li><span class="rk">${i+1}</span><span class="nm">${esc(nameOf(u))}</span><span class="pts">${m.scores[u]||0}</span></li>`).join('')}</ul>`}
